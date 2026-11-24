@@ -1,5 +1,6 @@
 from typing import Any as any_type
 from comfy import model_management
+import os
 import random
 import time
 import gc
@@ -27,15 +28,70 @@ random.seed(time.time())
 reserved_vram_random_state = random.getstate()
 random.setstate(initial_random_state)
 
+def get_current_device_index():
+    """获取当前 ComfyUI 使用的 CUDA 设备索引，兼容多卡环境"""
+    try:
+        get_dev = getattr(model_management, "get_torch_device", None)
+        if callable(get_dev):
+            dev = get_dev()
+            if getattr(dev, "type", None) == "cuda" and getattr(dev, "index", None) is not None:
+                return int(dev.index)
+    except Exception:
+        pass
+
+    try:
+        import torch
+
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
+            return int(torch.cuda.current_device())
+    except Exception:
+        pass
+
+    return 0
+
+
+def _get_nvml_handle(device_index):
+    """优先按当前 CUDA 设备 UUID 获取 NVML 句柄（兼容 CUDA_VISIBLE_DEVICES），失败则按索引回退"""
+    if not (pynvml_installed and pynvml is not None):
+        return None
+
+    try:
+        import torch
+
+        if (
+            hasattr(pynvml, "nvmlDeviceGetHandleByUUID")
+            and hasattr(torch, "cuda")
+            and torch.cuda.is_available()
+            and hasattr(torch.cuda, "get_device_properties")
+        ):
+            props = torch.cuda.get_device_properties(device_index)
+            uuid = getattr(props, "uuid", None)
+            if uuid:
+                uuid_str = str(uuid)
+                if not uuid_str.startswith("GPU-"):
+                    uuid_str = f"GPU-{uuid_str}"
+                return pynvml.nvmlDeviceGetHandleByUUID(uuid_str)
+    except Exception:
+        pass
+
+    try:
+        return pynvml.nvmlDeviceGetHandleByIndex(device_index)
+    except Exception:
+        return None
+
+
 def get_gpu_memory_info():
-    """获取GPU显存信息"""
+    """获取当前 GPU 显存信息 (total_gb, used_gb)"""
+    device_index = get_current_device_index()
+
     if pynvml_installed and pynvml is not None:
         try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            memory_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-            total = memory_info.total / (1024 * 1024 * 1024)
-            used = memory_info.used / (1024 * 1024 * 1024)
-            return total, used
+            handle = _get_nvml_handle(device_index)
+            if handle is not None:
+                memory_info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+                total = memory_info.total / (1024 * 1024 * 1024)
+                used = memory_info.used / (1024 * 1024 * 1024)
+                return total, used
         except Exception as e:
             print(f"[ReservedVRAM]获取GPU信息出错(NVML): {e}")
 
@@ -47,7 +103,10 @@ def get_gpu_memory_info():
             and torch.cuda.is_available()
             and hasattr(torch.cuda, "mem_get_info")
         ):
-            free, total = torch.cuda.mem_get_info()
+            try:
+                free, total = torch.cuda.mem_get_info(device_index)
+            except TypeError:
+                free, total = torch.cuda.mem_get_info()
             total_gb = total / (1024 * 1024 * 1024)
             used_gb = (total - free) / (1024 * 1024 * 1024)
             return total_gb, used_gb
@@ -55,6 +114,80 @@ def get_gpu_memory_info():
         print(f"[ReservedVRAM]获取GPU信息出错(torch): {e}")
 
     return None, None
+
+
+def get_process_vram_used_gb(device_index=None):
+    """估算当前 ComfyUI 进程在当前 GPU 上自身占用的显存 (GB)，用于 auto 模式扣除自身占用"""
+    if device_index is None:
+        device_index = get_current_device_index()
+
+    candidates = []
+
+    # 1. DynamicVRAM (comfy-aimdo)：包含当前卡的 PyTorch 分配 + VBAR 模型常驻显存
+    try:
+        import comfy.memory_management as memory_management
+
+        if getattr(memory_management, "aimdo_enabled", False):
+            import comfy_aimdo.control as aimdo_control
+
+            aimdo_lib = getattr(aimdo_control, "lib", None)
+            if aimdo_lib is not None:
+                get_devctx = getattr(aimdo_control, "get_devctx", None)
+                lib_get_usage = getattr(aimdo_lib, "get_total_vram_usage", None)
+                if callable(get_devctx) and callable(lib_get_usage):
+                    devctx = get_devctx(device_index)
+                    if devctx:
+                        val = int(lib_get_usage(devctx))
+                        if val >= 0:
+                            candidates.append(val)
+                else:
+                    ctrl_get_usage = getattr(aimdo_control, "get_total_vram_usage", None)
+                    if callable(ctrl_get_usage):
+                        val = int(ctrl_get_usage())
+                        if val >= 0:
+                            candidates.append(val)
+    except Exception:
+        pass
+
+    # 2. PyTorch 分配器自身保留显存（DynamicVRAM 关闭或旧版 aimdo 回退）
+    try:
+        import torch
+
+        if (
+            hasattr(torch, "cuda")
+            and torch.cuda.is_available()
+            and (not hasattr(torch.cuda, "is_initialized") or torch.cuda.is_initialized())
+            and hasattr(torch.cuda, "memory_reserved")
+        ):
+            try:
+                reserved_bytes = int(torch.cuda.memory_reserved(device_index))
+            except TypeError:
+                reserved_bytes = int(torch.cuda.memory_reserved())
+            if reserved_bytes >= 0:
+                candidates.append(reserved_bytes)
+    except Exception:
+        pass
+
+    # 3. NVML 单进程显存（Linux / TCC 驱动有效；Windows WDDM 下通常返回 None，自动忽略）
+    if pynvml_installed and pynvml is not None:
+        try:
+            handle = _get_nvml_handle(device_index)
+            get_procs = getattr(pynvml, "nvmlDeviceGetComputeRunningProcesses", None)
+            if handle is not None and callable(get_procs):
+                my_pid = os.getpid()
+                for proc in get_procs(handle):
+                    if getattr(proc, "pid", None) == my_pid:
+                        mem = getattr(proc, "usedGpuMemory", None)
+                        if isinstance(mem, int) and 0 <= mem < (1 << 60):
+                            candidates.append(mem)
+                        break
+        except Exception:
+            pass
+
+    if not candidates:
+        return 0.0
+    return max(candidates) / (1024 * 1024 * 1024)
+
 
 def set_reserved_vram(reserved_gb):
     reserved_gb = max(0.0, float(reserved_gb))
@@ -79,8 +212,11 @@ def sync_dynamic_vram_headroom(reserved_vram):
             return
 
         # Re-running init() can reset unrelated settings such as NVML pressure.
-        setter = getattr(aimdo_control.lib, "set_simple_vram_headroom", None)
-        if setter is not None:
+        # Prefer the public comfy-aimdo 0.6.0+ helper when available, falling back to lib.
+        setter = getattr(aimdo_control, "set_simple_vram_headroom", None)
+        if not callable(setter):
+            setter = getattr(aimdo_control.lib, "set_simple_vram_headroom", None)
+        if callable(setter):
             setter(int(reserved_vram))
     except Exception as e:
         print(f"[ReservedVRAM]同步DynamicVRAM预留显存失败: {e}")
@@ -168,15 +304,24 @@ class ReservedVRAMSetter:
         if mode == "auto":
             total, used = get_gpu_memory_info()
             if total is not None and used is not None:
-                # 自动计算预留显存
-                auto_reserved = used + reserved
-                auto_reserved = max(0, auto_reserved)
+                # 扣除当前 ComfyUI 进程自身已占显存，避免未清理显存时把已加载模型重复算进预留值
+                self_used = min(max(0.0, get_process_vram_used_gb()), used)
+                external_used = max(0.0, used - self_used)
+                auto_reserved = max(0.0, external_used + reserved)
                 # 如果设置了最大预留值且大于0，则应用限制
                 if auto_max_reserved > 0:
                     auto_reserved = min(auto_reserved, auto_max_reserved)
-                    print(f'[ReservedVRAM]set EXTRA_RESERVED_VRAM={auto_reserved:.2f}GB (自动模式: 总显存={total:.2f}GB, 已用={used:.2f}GB, 最大限制值{auto_max_reserved:.2f}GB)')
+                    print(
+                        f'[ReservedVRAM]set EXTRA_RESERVED_VRAM={auto_reserved:.2f}GB '
+                        f'(自动模式: 总显存={total:.2f}GB, 全局已用={used:.2f}GB, '
+                        f'本进程已用={self_used:.2f}GB, 外部已用={external_used:.2f}GB, 最大限制值{auto_max_reserved:.2f}GB)'
+                    )
                 else:
-                    print(f'[ReservedVRAM]set EXTRA_RESERVED_VRAM={auto_reserved:.2f}GB (自动模式: 总显存={total:.2f}GB, 已用={used:.2f}GB)')
+                    print(
+                        f'[ReservedVRAM]set EXTRA_RESERVED_VRAM={auto_reserved:.2f}GB '
+                        f'(自动模式: 总显存={total:.2f}GB, 全局已用={used:.2f}GB, '
+                        f'本进程已用={self_used:.2f}GB, 外部已用={external_used:.2f}GB)'
+                    )
                 set_reserved_vram(auto_reserved)
                 final_reserved_vram = round(auto_reserved, 2)
             else:
